@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -11,6 +12,10 @@ import (
 	"gopm/internal/protocol"
 )
 
+// errRegisterRejected marks server register rejections. These are permanent
+// (e.g. map port already in use), so retrying cannot succeed.
+var errRegisterRejected = errors.New("register rejected by server")
+
 // ClientConfig holds the client configuration.
 type ClientConfig struct {
 	ServerAddr string
@@ -19,7 +24,6 @@ type ClientConfig struct {
 	Token      string
 	Name       string
 	Retry      bool
-	Verbose    bool
 }
 
 // Client is the gopm client instance.
@@ -50,6 +54,10 @@ func (c *Client) Run() error {
 			err := c.connectAndRegister()
 			if err == nil {
 				err = c.runSession()
+			}
+
+			if errors.Is(err, errRegisterRejected) {
+				return err // permanent failure; retrying cannot succeed
 			}
 
 			select {
@@ -129,7 +137,7 @@ func (c *Client) connectAndRegister() error {
 			return fmt.Errorf("register failed (decode error: %v)", err)
 		}
 		conn.Close()
-		return fmt.Errorf("register failed: %s", regErr.Error)
+		return fmt.Errorf("%w: %s", errRegisterRejected, regErr.Error)
 
 	default:
 		conn.Close()
@@ -180,7 +188,11 @@ func (c *Client) runSession() error {
 	}
 }
 
-func (c *Client) heartbeatLoop(done chan struct{}) {
+// heartbeatLoop sends periodic pings over the control connection. It also
+// watches c.done: when the client is stopped it closes the control
+// connection so a read blocked in runSession unblocks immediately. This
+// covers the window where Stop() fires before the connection is assigned.
+func (c *Client) heartbeatLoop(sessionDone chan struct{}) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
@@ -192,10 +204,14 @@ func (c *Client) heartbeatLoop(done chan struct{}) {
 				Ts:   time.Now().Unix(),
 			}); err != nil {
 				common.Warn("ping failed: %v", err)
+				c.controlConn.Close()
 				return
 			}
 			common.Debug("sent ping")
-		case <-done:
+		case <-sessionDone:
+			return
+		case <-c.done:
+			c.controlConn.Close()
 			return
 		}
 	}

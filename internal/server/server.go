@@ -2,9 +2,11 @@ package server
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopm/internal/common"
@@ -21,37 +23,37 @@ type Mapping struct {
 	writeMu     sync.Mutex // protects Writer from concurrent writes
 	Reader      *bufio.Reader
 	Listener    net.Listener
-	LastSeen    time.Time
+	lastSeen    atomic.Int64 // unix nano of the last control message
 	done        chan struct{}
 }
 
 // PendingConn holds a public connection waiting for a client data connection.
 type PendingConn struct {
-	ConnID    string
+	ConnID     string
 	PublicConn net.Conn
-	MapPort   int
-	CreatedAt time.Time
-	timer     *time.Timer
+	MapPort    int
+	CreatedAt  time.Time
+	timer      *time.Timer
 }
 
 // Server is the gopm server instance.
 type Server struct {
-	controlPort int
-	token       string
-	verbose     bool
+	controlPort  int
+	token        string
+	shutdownOnce sync.Once
 
 	mu       sync.RWMutex
-	mappings map[int]*Mapping          // map_port -> Mapping
-	pending  map[string]*PendingConn   // conn_id -> PendingConn
-	done     chan struct{}             // signals server shutdown
+	mappings map[int]*Mapping        // map_port -> Mapping
+	pending  map[string]*PendingConn // conn_id -> PendingConn
+	done     chan struct{}           // signals server shutdown
 	ln       net.Listener
 }
+
 // NewServer creates a new server instance.
-func NewServer(controlPort int, token string, verbose bool) *Server {
+func NewServer(controlPort int, token string) *Server {
 	return &Server{
 		controlPort: controlPort,
 		token:       token,
-		verbose:     verbose,
 		mappings:    make(map[int]*Mapping),
 		pending:     make(map[string]*PendingConn),
 		done:        make(chan struct{}),
@@ -67,6 +69,9 @@ func (s *Server) Run() error {
 	}
 	s.ln = ln
 	common.Info("server listening on %s", addr)
+	if s.token == "" {
+		common.Warn("no token configured; any client can register mappings on this server")
+	}
 
 	for {
 		conn, err := ln.Accept()
@@ -84,29 +89,35 @@ func (s *Server) Run() error {
 }
 
 // Shutdown gracefully stops the server, closing all mappings and the listener.
+// Safe to call multiple times (e.g. signal handler plus -timeout timer).
 func (s *Server) Shutdown() {
-	close(s.done)
-	if s.ln != nil {
-		s.ln.Close()
-	}
-	s.mu.Lock()
-	for port := range s.mappings {
-		s.removeMappingLocked(port)
-	}
-	s.mu.Unlock()
+	s.shutdownOnce.Do(func() {
+		close(s.done)
+		if s.ln != nil {
+			s.ln.Close()
+		}
+		s.mu.Lock()
+		for port := range s.mappings {
+			s.removeMappingLocked(port)
+		}
+		s.mu.Unlock()
+	})
 }
 
 func (s *Server) handleConn(conn net.Conn) {
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
 
-	// Read first message to determine connection type
+	// Require the first message promptly so unauthenticated idle
+	// connections cannot hold goroutines open indefinitely.
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	msgType, data, err := protocol.ReadMessage(reader)
 	if err != nil {
 		common.Warn("failed to read first message from %s: %v", conn.RemoteAddr(), err)
 		conn.Close()
 		return
 	}
+	conn.SetReadDeadline(time.Time{})
 
 	switch msgType {
 	case protocol.TypeRegister:
@@ -168,9 +179,9 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 		Writer:      writer,
 		Reader:      reader,
 		Listener:    mapLn,
-		LastSeen:    time.Now(),
 		done:        make(chan struct{}),
 	}
+	m.lastSeen.Store(time.Now().UnixNano())
 
 	s.mappings[req.MapPort] = m
 	s.mu.Unlock()
@@ -218,7 +229,7 @@ func (s *Server) controlReadLoop(m *Mapping) {
 			return
 		}
 
-		m.LastSeen = time.Now()
+		m.lastSeen.Store(time.Now().UnixNano())
 
 		switch msgType {
 		case protocol.TypePing:
@@ -227,11 +238,17 @@ func (s *Server) controlReadLoop(m *Mapping) {
 				continue
 			}
 			m.writeMu.Lock()
-			protocol.WriteMessage(m.Writer, &protocol.PongMsg{
+			err := protocol.WriteMessage(m.Writer, &protocol.PongMsg{
 				Type: protocol.TypePong,
 				Ts:   ping.Ts,
 			})
 			m.writeMu.Unlock()
+			if err != nil {
+				// Control connection is dead; returning triggers mapping
+				// cleanup via the deferred removeMapping.
+				common.Warn("failed to send pong map=%d: %v", m.MapPort, err)
+				return
+			}
 			common.Debug("ping/pong map=%d", m.MapPort)
 
 		default:
@@ -304,6 +321,7 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 	}
 
 }
+
 // healthCheck monitors heartbeat timeout for a mapping.
 // If no message is received within 45 seconds, the mapping is removed.
 func (s *Server) healthCheck(m *Mapping) {
@@ -313,7 +331,8 @@ func (s *Server) healthCheck(m *Mapping) {
 	for {
 		select {
 		case <-ticker.C:
-			if time.Since(m.LastSeen) > 45*time.Second {
+			lastSeen := time.Unix(0, m.lastSeen.Load())
+			if time.Since(lastSeen) > 45*time.Second {
 				common.Warn("heartbeat timeout for map=%d, removing mapping", m.MapPort)
 				s.removeMapping(m.MapPort)
 				return
@@ -356,8 +375,12 @@ func (s *Server) handleJoin(conn net.Conn, reader *bufio.Reader, writer *bufio.W
 
 	common.Info("join success conn_id=%s", req.ConnID)
 
-	// Bridge: publicConn <-> dataConn
-	go common.PipeConns(pending.PublicConn, conn)
+	// Bridge: publicConn <-> dataConn. Route through the bufio reader/writer
+	// so any bytes buffered past the join request are not lost (mirrors the
+	// client-side bridge in client.handleNewConn).
+	go common.PipeRW(reader, writer, pending.PublicConn, pending.PublicConn,
+		func() { conn.Close() },
+		func() { pending.PublicConn.Close() })
 }
 
 func (s *Server) removeMapping(mapPort int) {
@@ -403,7 +426,7 @@ func (s *Server) checkToken(clientToken string) bool {
 	if s.token == "" {
 		return true
 	}
-	return s.token == clientToken
+	return subtle.ConstantTimeCompare([]byte(s.token), []byte(clientToken)) == 1
 }
 
 func (s *Server) sendError(conn net.Conn, writer *bufio.Writer, msgType, errMsg string) {

@@ -2,16 +2,16 @@ package protocol
 
 // Message types
 const (
-	TypeRegister     = "register"
-	TypeRegisterOK   = "register_ok"
-	TypeRegisterErr  = "register_error"
-	TypeNewConn      = "new_conn"
-	TypeJoin         = "join"
-	TypeJoinOK       = "join_ok"
-	TypeJoinErr      = "join_error"
-	TypePing         = "ping"
-	TypePong         = "pong"
-	TypeShutdown     = "shutdown"
+	TypeRegister    = "register"
+	TypeRegisterOK  = "register_ok"
+	TypeRegisterErr = "register_error"
+	TypeNewConn     = "new_conn"
+	TypeJoin        = "join"
+	TypeJoinOK      = "join_ok"
+	TypeJoinErr     = "join_error"
+	TypePing        = "ping"
+	TypePong        = "pong"
+	TypeShutdown    = "shutdown"
 )
 
 // BaseMessage is a minimal struct for detecting message type.

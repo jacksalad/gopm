@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -40,7 +39,7 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		s := server.NewServer(*port, *token, *verbose)
+		s := server.NewServer(*port, *token)
 
 		go func() {
 			<-sigCh
@@ -65,7 +64,7 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		localAddr := normalizeLocal(*local)
+		localAddr := common.NormalizeLocalAddr(*local)
 		cfg := client.ClientConfig{
 			ServerAddr: *serverAddr,
 			LocalAddr:  localAddr,
@@ -73,7 +72,6 @@ func main() {
 			Token:      *token,
 			Name:       *name,
 			Retry:      *retry,
-			Verbose:    *verbose,
 		}
 		c := client.NewClient(cfg)
 
@@ -99,12 +97,4 @@ func main() {
 		flag.Usage()
 		os.Exit(1)
 	}
-}
-
-// normalizeLocal converts "8080" to "127.0.0.1:8080".
-func normalizeLocal(addr string) string {
-	if _, err := strconv.Atoi(addr); err == nil {
-		return "127.0.0.1:" + addr
-	}
-	return addr
 }
