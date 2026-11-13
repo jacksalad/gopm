@@ -36,10 +36,22 @@ type PendingConn struct {
 	timer      *time.Timer
 }
 
+// Config holds the server configuration. Zero values fall back to defaults
+// so that legacy invocations (port + token only) keep working unchanged.
+type Config struct {
+	ControlPort  int
+	Token        string
+	MaxAuthFails int           // default DefaultMaxAuthFails
+	BanDuration  time.Duration // default DefaultBanDuration
+	AllowList    string        // comma-separated IPs/CIDRs; empty = allow all
+}
+
 // Server is the gopm server instance.
 type Server struct {
 	controlPort  int
 	token        string
+	guard        *Guard
+	allow        AllowList
 	shutdownOnce sync.Once
 
 	mu       sync.RWMutex
@@ -50,14 +62,20 @@ type Server struct {
 }
 
 // NewServer creates a new server instance.
-func NewServer(controlPort int, token string) *Server {
+func NewServer(cfg Config) (*Server, error) {
+	allow, err := ParseAllowList(cfg.AllowList)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
-		controlPort: controlPort,
-		token:       token,
+		controlPort: cfg.ControlPort,
+		token:       cfg.Token,
+		guard:       NewGuard(cfg.MaxAuthFails, cfg.BanDuration),
+		allow:       allow,
 		mappings:    make(map[int]*Mapping),
 		pending:     make(map[string]*PendingConn),
 		done:        make(chan struct{}),
-	}
+	}, nil
 }
 
 // Run starts the server and blocks until Shutdown is called or a fatal error occurs.
@@ -69,9 +87,17 @@ func (s *Server) Run() error {
 	}
 	s.ln = ln
 	common.Info("server listening on %s", addr)
-	if s.token == "" {
+	switch {
+	case s.token == "":
 		common.Warn("no token configured; any client can register mappings on this server")
+	case len(s.token) < 16:
+		common.Warn("token is shorter than 16 characters; use a long random token (e.g. openssl rand -hex 32) to resist brute force")
 	}
+	if !s.allow.Empty() {
+		common.Info("control port allow list active: %s", s.allow)
+	}
+
+	go s.guard.sweepLoop(s.done)
 
 	for {
 		conn, err := ln.Accept()
@@ -84,6 +110,20 @@ func (s *Server) Run() error {
 				continue
 			}
 		}
+
+		ip, src := remoteIP(conn)
+		if s.guard.IsBanned(src, time.Now()) {
+			common.Debug("rejecting banned source %s", src)
+			conn.Close()
+			continue
+		}
+		if !s.allow.Allows(ip) {
+			common.Warn("control connection rejected by allow list: src=%s", src)
+			s.guard.RecordFailure(src, time.Now())
+			conn.Close()
+			continue
+		}
+
 		go s.handleConn(conn)
 	}
 }
@@ -145,7 +185,8 @@ func (s *Server) handleConn(conn net.Conn) {
 func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, req *protocol.RegisterReq) {
 	// Validate token
 	if !s.checkToken(req.Token) {
-		s.sendError(conn, writer, protocol.TypeRegisterErr, "unauthorized")
+		_, src := remoteIP(conn)
+		s.authFailed(conn, writer, protocol.TypeRegisterErr, src)
 		return
 	}
 
@@ -199,6 +240,8 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 		s.removeMapping(req.MapPort)
 		return
 	}
+	_, src := remoteIP(conn)
+	s.guard.RecordSuccess(src, time.Now())
 
 	name := req.Name
 	if name == "" {
@@ -346,7 +389,8 @@ func (s *Server) healthCheck(m *Mapping) {
 func (s *Server) handleJoin(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, req *protocol.JoinReq) {
 	// Validate token
 	if !s.checkToken(req.Token) {
-		s.sendError(conn, writer, protocol.TypeJoinErr, "unauthorized")
+		_, src := remoteIP(conn)
+		s.authFailed(conn, writer, protocol.TypeJoinErr, src)
 		return
 	}
 
@@ -374,6 +418,8 @@ func (s *Server) handleJoin(conn net.Conn, reader *bufio.Reader, writer *bufio.W
 	}
 
 	common.Info("join success conn_id=%s", req.ConnID)
+	_, src := remoteIP(conn)
+	s.guard.RecordSuccess(src, time.Now())
 
 	// Bridge: publicConn <-> dataConn. Route through the bufio reader/writer
 	// so any bytes buffered past the join request are not lost (mirrors the
@@ -427,6 +473,17 @@ func (s *Server) checkToken(clientToken string) bool {
 		return true
 	}
 	return subtle.ConstantTimeCompare([]byte(s.token), []byte(clientToken)) == 1
+}
+
+// authFailed records a failed auth attempt against the source IP, slows the
+// response down to throttle online guessing, and sends the error reply.
+func (s *Server) authFailed(conn net.Conn, writer *bufio.Writer, msgType, src string) {
+	common.Warn("auth failed: bad token src=%s", src)
+	if d, banned := s.guard.RecordFailure(src, time.Now()); banned {
+		common.Warn("source %s banned for %s after repeated auth failures", src, d)
+	}
+	time.Sleep(authFailDelay)
+	s.sendError(conn, writer, msgType, "unauthorized")
 }
 
 func (s *Server) sendError(conn net.Conn, writer *bufio.Writer, msgType, errMsg string) {

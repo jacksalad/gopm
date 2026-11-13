@@ -36,7 +36,8 @@ Visitor → server:map_port → server generates conn_id → notifies client via
 
 - `cmd/gopm/main.go` — CLI flag parsing, signal handling (SIGINT/SIGTERM), optional `-timeout` for auto shutdown, dispatches to server or client
 - `internal/protocol/` — Message structs (`RegisterReq`, `NewConnMsg`, `JoinReq`, etc.) and JSON-line codec (`ReadMessage`/`WriteMessage`/`DecodeMessage`). Messages are limited to 4 KiB (`MaxMessageSize = 4096`) to prevent memory exhaustion attacks.
-- `internal/server/` — Server core: `mappings` map (map_port→Mapping), `pending` map (conn_id→PendingConn). Each mapping starts its own listener on `:map_port`. Pending connections have a 10-second timeout. Writer concurrency is protected by `Mapping.writeMu`. A `healthCheck` goroutine per mapping enforces the 45-second heartbeat timeout (`Mapping.lastSeen`, an `atomic.Int64`). The first message on a new connection must arrive within 10 seconds. Token comparison is constant-time (`crypto/subtle`); the server logs a warning when started without a token. Supports graceful shutdown via `Shutdown()` method.
+- `internal/server/` — Server core (`Config` struct + `NewServer(cfg)`): `mappings` map (map_port→Mapping), `pending` map (conn_id→PendingConn). Each mapping starts its own listener on `:map_port`. Pending connections have a 10-second timeout. Writer concurrency is protected by `Mapping.writeMu`. A `healthCheck` goroutine per mapping enforces the 45-second heartbeat timeout (`Mapping.lastSeen`, an `atomic.Int64`). The first message on a new connection must arrive within 10 seconds. Token comparison is constant-time (`crypto/subtle`); the server logs a warning when started without a token or with a token shorter than 16 chars.
+- `internal/server/guard.go` — Brute-force protection: `Guard` (per-IP failed-auth tracking with bans that double each cycle, capped at 24h; failed auths get a 200ms reply delay) and `AllowList` (optional control-port IP/CIDR allowlist via `-allow`). Both checked in the accept loop; bans keyed by source IP string. Failed auths log `auth failed: bad token src=IP` lines suitable for fail2ban.
 - `internal/client/` — Client core: connect→register→read loop + heartbeat goroutine. `handleNewConn` opens a data tunnel per visitor. Retry with backoff (1s→2s→5s, capped) when `-retry` is set; server register rejections (`errRegisterRejected`) are permanent and abort instead of retrying. The heartbeat goroutine watches `c.done` and closes the control connection so a stopped client cannot hang on a live session. `Stop()` is protected by `sync.Once` to prevent double-close panic.
 - `internal/common/` — `PipeConns`/`PipeRW` (bidirectional `io.Copy` bridge with error logging), `NormalizeLocalAddr`, `GenerateConnID` (with `crypto/rand` fallback), thread-safe logging utilities (`atomic.Bool` for verbose flag)
 
@@ -50,6 +51,8 @@ Visitor → server:map_port → server generates conn_id → notifies client via
 | Ping interval | 15s |
 | Heartbeat timeout | 45s (server removes mapping if no message received) |
 | Message size limit | 4096 bytes (enforced while reading) |
+| Auth failure ban | 5 fails → 10m base ban, doubling per cycle, 24h cap (`-max-fails`, `-ban-duration`) |
+| Auth failure reply delay | 200ms |
 
 ### Concurrency Safety
 

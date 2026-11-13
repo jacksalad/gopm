@@ -44,7 +44,7 @@ curl http://<公网IP>:8080
 ### 服务端
 
 ```bash
-./gopm -mode server -port <控制端口> [-token <token>] [-timeout <秒>] [-verbose]
+./gopm -mode server -port <控制端口> [-token <token>] [-max-fails <次数>] [-ban-duration <时长>] [-allow <IP列表>] [-timeout <秒>] [-verbose]
 ```
 
 | 参数 | 说明 | 必填 | 示例 |
@@ -52,6 +52,9 @@ curl http://<公网IP>:8080
 | `-mode` | 运行模式，固定为 `server` | 是 | `server` |
 | `-port` | 控制端口，接收客户端连接 | 是 | `9000` |
 | `-token` | 鉴权令牌，客户端必须提供相同值 | 否 | `abc123` |
+| `-max-fails` | 同一源 IP 认证失败多少次后封禁，默认 5 | 否 | `5` |
+| `-ban-duration` | 封禁基础时长，每重复封禁翻倍（上限 24h），默认 `10m` | 否 | `30m` |
+| `-allow` | 控制端口 IP 白名单（逗号分隔 IP/CIDR），为空则不限制 | 否 | `1.2.3.4,10.0.0.0/8` |
 | `-timeout` | 自动关闭时长（秒），0 为永久运行 | 否 | `3600` |
 | `-verbose` | 输出详细调试日志 | 否 | |
 
@@ -114,6 +117,38 @@ curl http://<公网IP>:8080
 ```
 
 若 Token 不匹配，客户端将收到 `unauthorized` 错误并注册失败。
+
+> **建议使用高强度 Token**（≥16 字符随机串，如 `openssl rand -hex 32` 生成）。Token 短于 16 字符时服务端启动会输出警告——应用层封禁只是减速带，Token 熵才是对抗暴力破解的根本。
+
+### 场景二（续）：防暴力破解加固
+
+服务端默认开启防爆破保护，无需额外配置：同一源 IP 认证失败 5 次即被封禁 10 分钟，每重复一轮封禁时长翻倍（10m → 20m → 40m … 上限 24h），认证成功自动解除计数。所有旧版客户端命令完全兼容，不受影响。
+
+```bash
+# 默认防护（失败 5 次封禁 10 分钟）
+./gopm -mode server -port 9000 -token my_secret_token
+
+# 自定义：失败 3 次封禁 30 分钟起步
+./gopm -mode server -port 9000 -token my_secret_token -max-fails 3 -ban-duration 30m
+
+# 控制端口只允许指定 IP/网段访问（客户端出口 IP 固定时推荐）
+./gopm -mode server -port 9000 -token my_secret_token -allow 1.2.3.4,10.0.0.0/8
+```
+
+每次认证失败会输出带来源 IP 的日志，可直接对接 fail2ban 做系统级封禁：
+
+```
+2026/11/14 05:06:47 [WARN] auth failed: bad token src=203.0.113.7
+```
+
+对应的 fail2ban 过滤规则（`/etc/fail2ban/filter.d/gopm.conf`）：
+
+```ini
+[Definition]
+failregex = .*auth failed: bad token src=<HOST>
+```
+
+> 提示：被映射的内网服务（如 SSH）自身的防爆破需另行配置（密钥登录、服务端 fail2ban 等），gopm 的防护只作用于控制端口。
 
 ### 场景三：映射内网数据库
 

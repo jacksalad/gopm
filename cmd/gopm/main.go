@@ -24,6 +24,9 @@ func main() {
 	retry := flag.Bool("retry", false, "auto reconnect (client mode)")
 	verbose := flag.Bool("verbose", false, "verbose logging")
 	timeout := flag.Int("timeout", 0, "auto shutdown after N seconds (0=forever)")
+	maxFails := flag.Int("max-fails", server.DefaultMaxAuthFails, "auth failures per source IP before ban (server mode)")
+	banDuration := flag.Duration("ban-duration", server.DefaultBanDuration, "base ban duration for banned IPs, doubling per repeat (server mode)")
+	allow := flag.String("allow", "", "comma-separated IPs/CIDRs allowed on the control port, e.g. 1.2.3.4,10.0.0.0/8 (server mode, empty=all)")
 	flag.Parse()
 
 	common.SetVerbose(*verbose)
@@ -39,7 +42,17 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		s := server.NewServer(*port, *token)
+		s, err := server.NewServer(server.Config{
+			ControlPort:  *port,
+			Token:        *token,
+			MaxAuthFails: *maxFails,
+			BanDuration:  *banDuration,
+			AllowList:    *allow,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
 
 		go func() {
 			<-sigCh
