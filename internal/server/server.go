@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -13,11 +14,22 @@ import (
 	"gopm/internal/protocol"
 )
 
+// Server-side timeouts.
+const (
+	firstMsgTimeout   = 10 * time.Second // unauthenticated connections must speak promptly
+	pendingTimeout    = 10 * time.Second // how long a visitor waits for the client to join
+	heartbeatTimeout  = 45 * time.Second // a silent control connection is considered dead
+	healthCheckPeriod = 15 * time.Second
+	acceptRetryDelay  = 500 * time.Millisecond // pause after a temporary accept error
+	shutdownWriteWait = time.Second            // how long the shutdown notice may block
+)
+
 // Mapping holds a single port mapping registration.
 type Mapping struct {
 	MapPort     int
 	LocalAddr   string
 	ClientName  string
+	ClientID    string // instance ID of the registering client; enables takeover on reconnect
 	ControlConn net.Conn
 	Writer      *bufio.Writer
 	writeMu     sync.Mutex // protects Writer from concurrent writes
@@ -44,6 +56,7 @@ type Config struct {
 	MaxAuthFails int           // default DefaultMaxAuthFails
 	BanDuration  time.Duration // default DefaultBanDuration
 	AllowList    string        // comma-separated IPs/CIDRs; empty = allow all
+	AllowPorts   string        // comma-separated ports/ranges clients may map; empty = allow all
 }
 
 // Server is the gopm server instance.
@@ -52,41 +65,52 @@ type Server struct {
 	token        string
 	guard        *Guard
 	allow        AllowList
+	ports        PortRanges
 	shutdownOnce sync.Once
 
-	mu       sync.RWMutex
-	mappings map[int]*Mapping        // map_port -> Mapping
-	pending  map[string]*PendingConn // conn_id -> PendingConn
-	done     chan struct{}           // signals server shutdown
-	ln       net.Listener
+	mu           sync.RWMutex
+	mappings     map[int]*Mapping        // map_port -> Mapping
+	pending      map[string]*PendingConn // conn_id -> PendingConn
+	done         chan struct{}           // closed when shutdown starts: tells every loop to stop
+	shutdownDone chan struct{}           // closed once Shutdown has finished its cleanup
+	ln           net.Listener            // control port listener, bound by NewServer
+	listen       func(network, address string) (net.Listener, error)
 }
 
-// NewServer creates a new server instance.
+// NewServer creates a server and binds the control port, so that a listen
+// failure is reported up front and Shutdown can always reach the listener.
 func NewServer(cfg Config) (*Server, error) {
 	allow, err := ParseAllowList(cfg.AllowList)
 	if err != nil {
 		return nil, err
 	}
+	ports, err := ParsePortRanges(cfg.AllowPorts)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.ControlPort))
+	if err != nil {
+		return nil, fmt.Errorf("listen on :%d: %w", cfg.ControlPort, err)
+	}
 	return &Server{
-		controlPort: cfg.ControlPort,
-		token:       cfg.Token,
-		guard:       NewGuard(cfg.MaxAuthFails, cfg.BanDuration),
-		allow:       allow,
-		mappings:    make(map[int]*Mapping),
-		pending:     make(map[string]*PendingConn),
-		done:        make(chan struct{}),
+		controlPort:  cfg.ControlPort,
+		token:        cfg.Token,
+		guard:        NewGuard(cfg.MaxAuthFails, cfg.BanDuration),
+		allow:        allow,
+		ports:        ports,
+		ln:           ln,
+		listen:       net.Listen,
+		mappings:     make(map[int]*Mapping),
+		pending:      make(map[string]*PendingConn),
+		done:         make(chan struct{}),
+		shutdownDone: make(chan struct{}),
 	}, nil
 }
 
-// Run starts the server and blocks until Shutdown is called or a fatal error occurs.
+// Run serves the control port. It blocks until Shutdown has finished or a
+// fatal error occurs.
 func (s *Server) Run() error {
-	addr := fmt.Sprintf(":%d", s.controlPort)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", addr, err)
-	}
-	s.ln = ln
-	common.Info("server listening on %s", addr)
+	common.Info("server listening on :%d", s.controlPort)
 	switch {
 	case s.token == "":
 		common.Warn("no token configured; any client can register mappings on this server")
@@ -96,19 +120,34 @@ func (s *Server) Run() error {
 	if !s.allow.Empty() {
 		common.Info("control port allow list active: %s", s.allow)
 	}
+	if !s.ports.Empty() {
+		common.Info("map ports restricted to: %s", s.ports)
+	}
 
 	go s.guard.sweepLoop(s.done)
 
 	for {
-		conn, err := ln.Accept()
+		conn, err := s.ln.Accept()
 		if err != nil {
 			select {
 			case <-s.done:
+				s.waitShutdown()
 				return nil // graceful shutdown
 			default:
-				common.Warn("accept error: %v", err)
+			}
+			if isTemporary(err) {
+				// Usually a transient resource shortage (e.g. out of file
+				// descriptors); retry after a pause instead of spinning.
+				common.Warn("temporary accept error: %v", err)
+				select {
+				case <-time.After(acceptRetryDelay):
+				case <-s.done:
+					s.waitShutdown()
+					return nil
+				}
 				continue
 			}
+			return fmt.Errorf("accept: %w", err)
 		}
 
 		ip, src := remoteIP(conn)
@@ -128,19 +167,48 @@ func (s *Server) Run() error {
 	}
 }
 
-// Shutdown gracefully stops the server, closing all mappings and the listener.
-// Safe to call multiple times (e.g. signal handler plus -timeout timer).
+// Shutdown gracefully stops the server, notifying clients, closing all
+// mappings and the listener. Safe to call multiple times (e.g. signal
+// handler plus -timeout timer).
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.done)
-		if s.ln != nil {
-			s.ln.Close()
-		}
+		s.ln.Close()
 		s.mu.Lock()
-		for port := range s.mappings {
-			s.removeMappingLocked(port)
+		for _, m := range s.mappings {
+			s.notifyShutdown(m)
+			s.removeMappingLocked(m)
 		}
 		s.mu.Unlock()
+		close(s.shutdownDone)
+	})
+}
+
+// waitShutdown blocks until Shutdown has finished its cleanup. Run must not
+// return before that: callers exit the process as soon as Run returns, and
+// Shutdown usually runs in another goroutine (signal handler, -timeout
+// timer), so the exit would cut off the client notifications and the
+// mapping cleanup still in progress.
+func (s *Server) waitShutdown() {
+	<-s.shutdownDone
+}
+
+// isTemporary reports whether an accept error is likely transient and thus
+// worth retrying.
+func isTemporary(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Temporary()
+}
+
+// notifyShutdown tells a client that the server is going away. The write is
+// bounded by a deadline so an unresponsive client cannot stall the shutdown.
+func (s *Server) notifyShutdown(m *Mapping) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.ControlConn.SetWriteDeadline(time.Now().Add(shutdownWriteWait))
+	protocol.WriteMessage(m.Writer, &protocol.ShutdownMsg{
+		Type:   protocol.TypeShutdown,
+		Reason: "server shutting down",
 	})
 }
 
@@ -150,7 +218,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// Require the first message promptly so unauthenticated idle
 	// connections cannot hold goroutines open indefinitely.
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	conn.SetReadDeadline(time.Now().Add(firstMsgTimeout))
 	msgType, data, err := protocol.ReadMessage(reader)
 	if err != nil {
 		common.Warn("failed to read first message from %s: %v", conn.RemoteAddr(), err)
@@ -195,17 +263,29 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 		s.sendError(conn, writer, protocol.TypeRegisterErr, "invalid_map_port")
 		return
 	}
-
-	// Check port conflict
-	s.mu.Lock()
-	if _, exists := s.mappings[req.MapPort]; exists {
-		s.mu.Unlock()
-		s.sendError(conn, writer, protocol.TypeRegisterErr, fmt.Sprintf("map port %d already in use", req.MapPort))
+	if !s.ports.Allows(req.MapPort) {
+		s.sendError(conn, writer, protocol.TypeRegisterErr, fmt.Sprintf("map port %d not allowed", req.MapPort))
 		return
 	}
 
+	// Check port conflict
+	s.mu.Lock()
+	if old, exists := s.mappings[req.MapPort]; exists {
+		// The same client instance may replace its own registration: after
+		// a network blip the client reconnects within seconds, while the
+		// server would otherwise keep the stale mapping until the heartbeat
+		// timeout. Anyone else is still rejected.
+		if req.ClientID == "" || old.ClientID != req.ClientID {
+			s.mu.Unlock()
+			s.sendError(conn, writer, protocol.TypeRegisterErr, fmt.Sprintf("map port %d already in use", req.MapPort))
+			return
+		}
+		s.removeMappingLocked(old)
+		common.Info("client %s reconnected, replacing stale mapping on :%d", displayName(req, conn), req.MapPort)
+	}
+
 	// Start map port listener
-	mapLn, err := net.Listen("tcp", fmt.Sprintf(":%d", req.MapPort))
+	mapLn, err := s.listen("tcp", fmt.Sprintf(":%d", req.MapPort))
 	if err != nil {
 		s.mu.Unlock()
 		s.sendError(conn, writer, protocol.TypeRegisterErr, fmt.Sprintf("listen failed: %v", err))
@@ -216,6 +296,7 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 		MapPort:     req.MapPort,
 		LocalAddr:   req.LocalAddr,
 		ClientName:  req.Name,
+		ClientID:    req.ClientID,
 		ControlConn: conn,
 		Writer:      writer,
 		Reader:      reader,
@@ -237,17 +318,13 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 	m.writeMu.Unlock()
 	if err != nil {
 		common.Warn("failed to send register_ok: %v", err)
-		s.removeMapping(req.MapPort)
+		s.removeMapping(m)
 		return
 	}
 	_, src := remoteIP(conn)
 	s.guard.RecordSuccess(src, time.Now())
 
-	name := req.Name
-	if name == "" {
-		name = conn.RemoteAddr().String()
-	}
-	common.Info("client registered: name=%s map=%d local=%s", name, req.MapPort, req.LocalAddr)
+	common.Info("client registered: name=%s map=%d local=%s", displayName(req, conn), req.MapPort, common.Sanitize(req.LocalAddr))
 	common.Info("mapping listen started on :%d", req.MapPort)
 
 	// Start accepting public connections on map port
@@ -260,9 +337,18 @@ func (s *Server) handleRegister(conn net.Conn, reader *bufio.Reader, writer *buf
 	s.controlReadLoop(m)
 }
 
+// displayName returns the client name for logs, falling back to its address.
+// The name is client-supplied, so it is sanitized before it reaches the log.
+func displayName(req *protocol.RegisterReq, conn net.Conn) string {
+	if req.Name == "" {
+		return conn.RemoteAddr().String()
+	}
+	return common.Sanitize(req.Name)
+}
+
 func (s *Server) controlReadLoop(m *Mapping) {
 	defer func() {
-		s.removeMapping(m.MapPort)
+		s.removeMapping(m)
 	}()
 
 	for {
@@ -308,9 +394,22 @@ func (s *Server) acceptPublicConns(m *Mapping) {
 			case <-m.done:
 				return // mapping removed
 			default:
-				common.Warn("accept error on map port %d: %v", m.MapPort, err)
-				return
 			}
+			if isTemporary(err) {
+				// Retry after a pause: leaving the loop here would leave the
+				// mapping registered (the client still sees heartbeats) while
+				// its port silently stops accepting visitors.
+				common.Warn("temporary accept error on map port %d: %v", m.MapPort, err)
+				select {
+				case <-time.After(acceptRetryDelay):
+				case <-m.done:
+					return
+				}
+				continue
+			}
+			common.Warn("accept error on map port %d, removing mapping: %v", m.MapPort, err)
+			s.removeMapping(m)
+			return
 		}
 
 		go s.handlePublicConn(m, pubConn)
@@ -323,7 +422,6 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 
 	common.Info("new visitor map=%d src=%s conn_id=%s", m.MapPort, srcAddr, connID)
 
-	// Create pending entry
 	pending := &PendingConn{
 		ConnID:     connID,
 		PublicConn: pubConn,
@@ -331,17 +429,20 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 		CreatedAt:  time.Now(),
 	}
 
-	// Set timeout timer
-	pending.timer = time.AfterFunc(10*time.Second, func() {
+	s.mu.Lock()
+	s.pending[connID] = pending
+	pending.timer = time.AfterFunc(pendingTimeout, func() {
 		s.mu.Lock()
+		defer s.mu.Unlock()
+		// A join may have taken the entry after Stop() reported the timer
+		// had already fired; only drop the visitor if it is still pending.
+		if cur, ok := s.pending[connID]; !ok || cur != pending {
+			return
+		}
 		delete(s.pending, connID)
-		s.mu.Unlock()
 		common.Warn("pending timeout conn_id=%s", connID)
 		pubConn.Close()
 	})
-
-	s.mu.Lock()
-	s.pending[connID] = pending
 	s.mu.Unlock()
 
 	// Notify client via control connection (protected by writeMu)
@@ -357,27 +458,28 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 	if err != nil {
 		common.Warn("failed to send new_conn to client: %v", err)
 		s.mu.Lock()
-		delete(s.pending, connID)
+		if cur, ok := s.pending[connID]; ok && cur == pending {
+			delete(s.pending, connID)
+		}
 		s.mu.Unlock()
 		pending.timer.Stop()
 		pubConn.Close()
 	}
-
 }
 
 // healthCheck monitors heartbeat timeout for a mapping.
 // If no message is received within 45 seconds, the mapping is removed.
 func (s *Server) healthCheck(m *Mapping) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(healthCheckPeriod)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
 			lastSeen := time.Unix(0, m.lastSeen.Load())
-			if time.Since(lastSeen) > 45*time.Second {
+			if time.Since(lastSeen) > heartbeatTimeout {
 				common.Warn("heartbeat timeout for map=%d, removing mapping", m.MapPort)
-				s.removeMapping(m.MapPort)
+				s.removeMapping(m)
 				return
 			}
 		case <-m.done:
@@ -424,21 +526,27 @@ func (s *Server) handleJoin(conn net.Conn, reader *bufio.Reader, writer *bufio.W
 	// Bridge: publicConn <-> dataConn. Route through the bufio reader/writer
 	// so any bytes buffered past the join request are not lost (mirrors the
 	// client-side bridge in client.handleNewConn).
-	go common.PipeRW(reader, writer, pending.PublicConn, pending.PublicConn,
-		func() { conn.Close() },
-		func() { pending.PublicConn.Close() })
+	go func() {
+		st := common.Pipe(
+			common.Endpoint{Conn: conn, Reader: reader, Writer: writer},
+			common.Endpoint{Conn: pending.PublicConn},
+		)
+		common.Debug("tunnel closed conn_id=%s visitor->client=%d client->visitor=%d bytes", req.ConnID, st.BtoA, st.AtoB)
+	}()
 }
 
-func (s *Server) removeMapping(mapPort int) {
+func (s *Server) removeMapping(m *Mapping) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.removeMappingLocked(mapPort)
+	s.removeMappingLocked(m)
 }
 
-// removeMappingLocked removes a mapping. Caller must hold s.mu.
-func (s *Server) removeMappingLocked(mapPort int) {
-	m, ok := s.mappings[mapPort]
-	if !ok {
+// removeMappingLocked removes a mapping. Caller must hold s.mu. The removal
+// is keyed on the mapping itself rather than its port: a delayed cleanup
+// (e.g. the read loop of a connection that was already closed) must not
+// tear down a newer registration that has since taken over the port.
+func (s *Server) removeMappingLocked(m *Mapping) {
+	if cur, ok := s.mappings[m.MapPort]; !ok || cur != m {
 		return
 	}
 
@@ -457,15 +565,15 @@ func (s *Server) removeMappingLocked(mapPort int) {
 
 	// Clean up pending connections for this map port
 	for id, p := range s.pending {
-		if p.MapPort == mapPort {
+		if p.MapPort == m.MapPort {
 			p.timer.Stop()
 			p.PublicConn.Close()
 			delete(s.pending, id)
 		}
 	}
 
-	delete(s.mappings, mapPort)
-	common.Info("client disconnected, mapping removed: :%d", mapPort)
+	delete(s.mappings, m.MapPort)
+	common.Info("client disconnected, mapping removed: :%d", m.MapPort)
 }
 
 func (s *Server) checkToken(clientToken string) bool {

@@ -20,12 +20,19 @@ type BaseMessage struct {
 }
 
 // RegisterReq is the client->server registration request.
+//
+// ClientID identifies the client process across reconnects. Registering a
+// port that is already mapped by the same ClientID replaces the stale
+// mapping, so a client that lost its control connection can re-register
+// before the server's heartbeat timeout reclaims the port. It is optional;
+// clients that omit it get the legacy behavior (port conflicts rejected).
 type RegisterReq struct {
 	Type      string `json:"type"`
 	MapPort   int    `json:"map_port"`
 	LocalAddr string `json:"local_addr"`
 	Token     string `json:"token,omitempty"`
 	Name      string `json:"name,omitempty"`
+	ClientID  string `json:"client_id,omitempty"`
 }
 
 // RegisterOK is the server->client registration success response.

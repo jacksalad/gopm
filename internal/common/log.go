@@ -4,9 +4,14 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
+
+// Version is the release version of gopm.
+const Version = "1.3"
 
 var (
 	verbose atomic.Bool
@@ -23,6 +28,22 @@ func logf(level, format string, args ...any) {
 	defer logMu.Unlock()
 	msg := fmt.Sprintf(format, args...)
 	log.Printf("[%s] %s", level, msg)
+}
+
+// Sanitize replaces every non-printable rune with "_" so that peer-supplied
+// strings (client names, addresses) cannot inject log lines or terminal
+// escape sequences.
+func Sanitize(s string) string {
+	notPrintable := func(r rune) bool { return !unicode.IsPrint(r) }
+	if strings.IndexFunc(s, notPrintable) < 0 {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if notPrintable(r) {
+			return '_'
+		}
+		return r
+	}, s)
 }
 
 // Info logs an info-level message.
