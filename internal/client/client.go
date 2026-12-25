@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -143,8 +144,10 @@ func (c *Client) Run() error {
 
 	retryIdx := 0
 	for {
+		registered := false
 		sess, err := c.connectAndRegister()
 		if err == nil {
+			registered = true
 			started := time.Now()
 			err = c.runSession(sess)
 			// A session that lasted a while means the connection was
@@ -161,7 +164,14 @@ func (c *Client) Run() error {
 			return nil
 		}
 
-		common.Warn("control connection lost, reconnecting...")
+		// The reason matters: "reconnecting..." alone does not tell an
+		// unreachable server, a rejected handshake and a lost session apart.
+		delay := c.cfg.timings.retries[retryIdx]
+		if registered {
+			common.Warn("control connection lost: %v; reconnecting in %s", err, delay)
+		} else {
+			common.Warn("%v; retrying in %s", err, delay)
+		}
 
 		select {
 		case <-time.After(c.cfg.timings.retries[retryIdx]):
@@ -370,48 +380,41 @@ func (c *Client) heartbeatLoop(sess *session, sessionDone chan struct{}) {
 	}
 }
 
+// joinAttempts is how many data connections the client opens for one
+// visitor before giving up. Setting one up can fail while the control
+// connection is perfectly healthy (measured on a lossy public link: a few
+// visitors in a thousand), and the visitor is waiting on the server the
+// whole time.
+const joinAttempts = 3
+
+// errJoinRejected marks a join the server answered with join_error. The
+// server has decided (unknown or expired conn_id), so another connection
+// would only get the same answer.
+var errJoinRejected = errors.New("server rejected join")
+
 func (c *Client) handleNewConn(msg *protocol.NewConnMsg) {
 	common.Info("new_conn conn_id=%s", msg.ConnID)
 
-	// Dial server for data connection
-	dataConn, err := net.DialTimeout("tcp", c.cfg.ServerAddr, c.cfg.timings.dial)
-	if err != nil {
-		common.Warn("dial server for data conn failed: %v", err)
-		return
-	}
-
-	dataWriter := bufio.NewWriter(dataConn)
-	dataReader := bufio.NewReader(dataConn)
-
-	// Send join
-	if err := protocol.WriteMessage(dataWriter, &protocol.JoinReq{
-		Type:   protocol.TypeJoin,
-		ConnID: msg.ConnID,
-		Token:  c.cfg.Token,
-	}); err != nil {
-		common.Warn("send join failed: %v", err)
-		dataConn.Close()
-		return
-	}
-
-	// Read join_ok
-	msgType, _, err := readHandshake(dataConn, dataReader, c.cfg.timings.handshake)
-	if err != nil {
-		common.Warn("read join response failed: %v", err)
-		dataConn.Close()
-		return
-	}
-
-	if msgType == protocol.TypeJoinErr {
-		common.Warn("join error for conn_id=%s", msg.ConnID)
-		dataConn.Close()
-		return
-	}
-
-	if msgType != protocol.TypeJoinOK {
-		common.Warn("unexpected join response type: %s", msgType)
-		dataConn.Close()
-		return
+	// Open a data connection and join. An attempt that breaks before the
+	// server answers is retried on a new connection: the visitor is still
+	// pending on the server side, and the failure is the connection's, not
+	// the request's.
+	var dataConn net.Conn
+	var dataReader *bufio.Reader
+	var dataWriter *bufio.Writer
+	for attempt := 1; ; attempt++ {
+		conn, r, w, err := c.joinOnce(msg.ConnID)
+		if err == nil {
+			dataConn, dataReader, dataWriter = conn, r, w
+			break
+		}
+		retry := attempt < joinAttempts && joinRetryable(err)
+		if retry {
+			common.Warn("join attempt %d/%d for conn_id=%s failed: %v; retrying", attempt, joinAttempts, msg.ConnID, err)
+		} else {
+			common.Warn("join failed conn_id=%s: %v", msg.ConnID, err)
+			return
+		}
 	}
 
 	// Dial local service
@@ -432,6 +435,64 @@ func (c *Client) handleNewConn(msg *protocol.NewConnMsg) {
 		common.Endpoint{Conn: localConn},
 	)
 	common.Info("tunnel closed conn_id=%s in=%d out=%d bytes", msg.ConnID, st.AtoB, st.BtoA)
+}
+
+// joinOnce opens a data connection and performs the join handshake for
+// connID. On success the connection is ready to carry raw traffic; the
+// bufio wrappers return with it because they may already hold traffic.
+func (c *Client) joinOnce(connID string) (conn net.Conn, r *bufio.Reader, w *bufio.Writer, err error) {
+	conn, err = net.DialTimeout("tcp", c.cfg.ServerAddr, c.cfg.timings.dial)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("dial server for data conn: %w", err)
+	}
+	w = bufio.NewWriter(conn)
+	r = bufio.NewReader(conn)
+
+	if err := protocol.WriteMessage(w, &protocol.JoinReq{
+		Type:   protocol.TypeJoin,
+		ConnID: connID,
+		Token:  c.cfg.Token,
+	}); err != nil {
+		conn.Close()
+		return nil, nil, nil, fmt.Errorf("send join: %w", err)
+	}
+
+	msgType, data, err := readHandshake(conn, r, c.cfg.timings.handshake)
+	if err != nil {
+		conn.Close()
+		return nil, nil, nil, fmt.Errorf("read join response: %w", err)
+	}
+
+	switch msgType {
+	case protocol.TypeJoinOK:
+		return conn, r, w, nil
+	case protocol.TypeJoinErr:
+		var joinErr protocol.JoinError
+		if err := protocol.DecodeMessage(data, &joinErr); err != nil {
+			conn.Close()
+			return nil, nil, nil, fmt.Errorf("%w (decode error: %v)", errJoinRejected, err)
+		}
+		conn.Close()
+		return nil, nil, nil, fmt.Errorf("%w: %s", errJoinRejected, joinErr.Error)
+	default:
+		conn.Close()
+		return nil, nil, nil, fmt.Errorf("unexpected join response type: %s", msgType)
+	}
+}
+
+// joinRetryable reports whether a failed join attempt is worth repeating on
+// a new connection: the connection broke before the server answered (EOF,
+// reset, a refused dial). Anything else is final. A server that stayed
+// silent until the deadline: the visitor's wait on the server side is over
+// by then too, and the join may still be on its way, so a second one could
+// only collide with it. A rejection: a new connection would get the same
+// answer.
+func joinRetryable(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return !ne.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // Stop signals the client to stop.

@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -320,6 +321,77 @@ func TestClientStopEndsSessionCleanly(t *testing.T) {
 		t.Fatalf("after Stop Run returned %v, want nil", err)
 	}
 	c.Stop() // idempotent
+}
+
+// logBuffer is a concurrency-safe log sink for tests that assert on log
+// lines.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) contains(substr string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Contains(b.buf.String(), substr)
+}
+
+// waitLogged blocks until the log contains substr.
+func waitLogged(t *testing.T, b *logBuffer, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !b.contains(substr) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log does not mention %q", substr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// tapLog captures the global log for the test.
+func tapLog(t *testing.T) *logBuffer {
+	t.Helper()
+	b := &logBuffer{}
+	log.SetOutput(b)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return b
+}
+
+// In -retry mode a failed attempt must say why, and when the next one
+// comes: an operator has to tell a server that cannot be reached from one
+// that rejects the handshake, without waiting for the retry to succeed or
+// fail.
+func TestClientRetryLogsConnectFailure(t *testing.T) {
+	buf := tapLog(t)
+	fast := timings{handshake: 50 * time.Millisecond, retries: []time.Duration{20 * time.Millisecond}}
+	addr, registers := startFakeControl(t, holdReply, nil) // accepts the connection, never answers
+	runClient(t, testConfig(addr, true, fast))
+	<-registers
+
+	waitLogged(t, buf, "read register response") // the reason ...
+	waitLogged(t, buf, "retrying in 20ms")       // ... and the delay
+	if buf.contains("control connection lost") {
+		t.Error("a failed connect is logged as a lost control connection")
+	}
+}
+
+// A lost session is reported as such, with its cause.
+func TestClientRetryLogsSessionLoss(t *testing.T) {
+	buf := tapLog(t)
+	fast := timings{retries: []time.Duration{20 * time.Millisecond}}
+	addr, registers := startFakeControl(t, replyOK, func(conn net.Conn, _ *bufio.Reader, _ *bufio.Writer) {
+		conn.Close() // the session dies right after it was established
+	})
+	runClient(t, testConfig(addr, true, fast))
+	<-registers
+
+	waitLogged(t, buf, "control connection lost: read error: EOF; reconnecting in 20ms")
 }
 
 // A server rejection is final: no reconnect, the reason is reported.

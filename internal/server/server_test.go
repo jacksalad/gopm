@@ -228,15 +228,57 @@ func TestRegisterTakeoverRequiresClientID(t *testing.T) {
 	}
 }
 
-func TestRegisterAllowPorts(t *testing.T) {
-	s, addr := newTestServer(t, Config{AllowPorts: "8000-8002, 9000"})
+// freePortRun returns the lowest of n consecutive free TCP ports, searched
+// from well below the ephemeral range. The ports have to stay free across
+// several connections, and on Windows an outbound connection takes the
+// very ports a probe has just released (seen with a run taken from the
+// ephemeral range: the first register's dial landed on its last port).
+func freePortRun(t *testing.T, n int) int {
+	t.Helper()
+	for base := 20000; base < 40000; base++ {
+		if runIsFree(base, n) {
+			return base
+		}
+	}
+	t.Fatalf("no run of %d free ports found below 40000", n)
+	return 0
+}
 
-	for _, port := range []int{8000, 8001, 8002, 9000} {
+// runIsFree reports whether base..base+n-1 can all be bound the way the
+// server binds its ports.
+func runIsFree(base, n int) bool {
+	var held []net.Listener
+	for i := 0; i < n; i++ {
+		l, err := net.Listen("tcp", fmt.Sprintf(":%d", base+i))
+		if err != nil {
+			for _, l := range held {
+				l.Close()
+			}
+			return false
+		}
+		held = append(held, l)
+	}
+	for _, l := range held {
+		l.Close()
+	}
+	return true
+}
+
+func TestRegisterAllowPorts(t *testing.T) {
+	// Free ports rather than fixed ones: the allowed ports get bound, so
+	// the test must not depend on 8000 or 9000 being unused on its machine
+	// (the cloud test host runs a gopm server on exactly those).
+	// Allowed: a run of three plus one beyond a gap; the gap and the
+	// neighbours are not allowed.
+	base := freePortRun(t, 5)
+	s, addr := newTestServer(t, Config{AllowPorts: fmt.Sprintf("%d-%d, %d", base, base+2, base+4)})
+
+	for _, port := range []int{base, base + 1, base + 2, base + 4} {
 		if _, _, rep := rawHandshake(t, addr, registerReq(port, "")); rep.msgType != protocol.TypeRegisterOK {
 			t.Errorf("port %d: reply = %+v, want ok", port, rep)
 		}
 	}
-	for _, port := range []int{7999, 8003, 8999, 9001} {
+	for _, port := range []int{base - 1, base + 3, base + 5} {
 		conn, r, rep := rawHandshake(t, addr, registerReq(port, ""))
 		if rep.msgType != protocol.TypeRegisterErr || rep.errText != fmt.Sprintf("map port %d not allowed", port) {
 			t.Errorf("port %d: reply = %+v, want not allowed", port, rep)

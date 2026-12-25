@@ -19,7 +19,7 @@ No external dependencies — pure Go standard library only. No Makefile, no CI y
 go test -race ./...
 ```
 
-- `internal/protocol`, `internal/server`, `internal/client`: unit tests. Client timings are per instance (`ClientConfig.timings`, zero values use the defaults) so tests can shorten them without global state.
+- `internal/protocol`, `internal/server`, `internal/client`: unit tests. Timings are per instance (`ClientConfig.timings`, `server.Config.timings`; zero values use the defaults) so tests can shorten them without global state.
 - `internal/client/e2e_test.go`: a real server and real clients in one process (bulk data, half-close, concurrent visitors, reconnect takeover, multi-mapping).
 - `cmd/gopm/main_test.go`: the real binary as child processes, covering what in-process tests cannot — signals, `-timeout`, and cleanup that must finish before `main` returns. It builds the binary once per run with `go build`, so it needs the Go toolchain (skips otherwise). Signal tests are skipped on Windows.
 - When changing timings or shutdown behavior, prefer a test that fails without the fix (revert the fix locally and check the test goes red).
@@ -48,10 +48,10 @@ Visitor → server:map_port → server generates conn_id → notifies client via
 
 - `cmd/gopm/main.go` — CLI flag parsing, signal handling (SIGINT/SIGTERM; the default handler is restored after the first signal so a second one terminates immediately), optional `-timeout` for auto shutdown, dispatches to server or client. A single `-local/-map` pair is turned into a one-entry `FileConfig`, so every client runs through `Multi`.
 - `internal/protocol/` — Message structs (`RegisterReq`, `NewConnMsg`, `JoinReq`, etc.) and JSON-line codec (`ReadMessage`/`WriteMessage`/`DecodeMessage`). Messages are limited to 4 KiB (`MaxMessageSize = 4096`) to prevent memory exhaustion attacks. `RegisterReq.ClientID` is optional; a server that does not know it ignores the field.
-- `internal/server/` — Server core (`Config` struct + `NewServer(cfg)`): `NewServer` binds the control port up front (a listen failure is reported before anything starts, and `Shutdown` can always reach the listener); `Run` serves. State: `mappings` map (map_port→Mapping), `pending` map (conn_id→PendingConn). Each mapping starts its own listener on `:map_port`. Pending connections have a 10-second timeout. Writer concurrency is protected by `Mapping.writeMu`. A `healthCheck` goroutine per mapping enforces the 45-second heartbeat timeout (`Mapping.lastSeen`, an `atomic.Int64`). The first message on a new connection must arrive within 10 seconds. Token comparison is constant-time (`crypto/subtle`); the server logs a warning when started without a token or with a token shorter than 16 chars.
+- `internal/server/` — Server core (`Config` struct + `NewServer(cfg)`): `NewServer` binds the control port up front (a listen failure is reported before anything starts, and `Shutdown` can always reach the listener); `Run` serves. Timeouts live in `Server.timings` (defaults in `defaultTimings`). State: `mappings` map (map_port→Mapping), `pending` map (conn_id→PendingConn). Each mapping starts its own listener on `:map_port`. Pending connections have a 10-second timeout. Writer concurrency is protected by `Mapping.writeMu`. A `healthCheck` goroutine per mapping enforces the 45-second heartbeat timeout (`Mapping.lastSeen`, an `atomic.Int64`). The first message on a new connection must arrive within 10 seconds. Token comparison is constant-time (`crypto/subtle`); the server logs a warning when started without a token or with a token shorter than 16 chars.
 - `internal/server/guard.go` — Brute-force protection: `Guard` (per-IP failed-auth tracking with bans that double each cycle, capped at 24h; failed auths get a 200ms reply delay) and `AllowList` (optional control-port IP/CIDR allowlist via `-allow`). Both checked in the accept loop; bans keyed by source IP string. Failed auths log `auth failed: bad token src=IP` lines suitable for fail2ban.
 - `internal/server/ports.go` — `PortRanges` (optional set of map ports clients may register, via `-allow-ports`); checked in `handleRegister` after token and port validation.
-- `internal/client/` — `client.go`: `Client` is one mapping: connect→register→read loop + heartbeat goroutine, retry with backoff when `-retry` is set. `config.go`: `-config` file loading (`FileConfig`/`LoadConfig`) and `Multi`, which runs several `Client`s in one process.
+- `internal/client/` — `client.go`: `Client` is one mapping: connect→register→read loop + heartbeat goroutine, retry with backoff when `-retry` is set (each failed attempt is logged with its error and the next delay). Data connections go through `joinOnce` (dial + join handshake); see "Join retry" below. `config.go`: `-config` file loading (`FileConfig`/`LoadConfig`) and `Multi`, which runs several `Client`s in one process.
 - `internal/common/` — `Pipe`/`Endpoint`/`PipeStats` (bidirectional `io.Copy` bridge that propagates half-close and closes both connections when done), `NormalizeLocalAddr`, `GenerateConnID` (with `crypto/rand` fallback), `Sanitize`, thread-safe logging utilities (`atomic.Bool` for verbose flag), `Version`.
 
 ### Reconnect and takeover
@@ -59,6 +59,10 @@ Visitor → server:map_port → server generates conn_id → notifies client via
 A control connection can die without any error surfacing on the socket (network change, NAT timeout), so the client treats 45s without a `pong` as a lost connection and reconnects. The server only notices such a loss after its own 45s heartbeat timeout, so the client would otherwise be rejected with `map port already in use` by its own stale mapping. Instead each `Client` generates a random `clientID` at start; registering a port that is currently mapped by the **same** `clientID` (and the same token) replaces the stale mapping. Any other registration for that port is rejected as before. Legacy clients send no `clientID` and get the legacy behavior.
 
 Server register rejections (`errRegisterRejected`: unauthorized, invalid/disallowed port, port taken by someone else, listen failed) are permanent and abort instead of retrying.
+
+### Join retry
+
+A new client→server connection can fail while the control connection is healthy (lossy link, a NAT or transparent proxy giving up on the dial). `handleNewConn` therefore retries the join on a new connection, up to `joinAttempts` (3), while the visitor is still pending on the server (10s). Only a connection that broke before the server answered is retried (`joinRetryable`: EOF, reset, refused dial). A `join_error` is final (a new connection would get the same answer), and so is a reply timeout: by then the server's pending window is over too, and the first join may still be on its way, so a second one could only collide with it. The retry is client-side only and works against older servers.
 
 ### Half-close
 
@@ -76,6 +80,7 @@ Server register rejections (`errRegisterRejected`: unauthorized, invalid/disallo
 | First message deadline | 10s (unauthenticated connections are dropped) |
 | Pending join wait | 10s |
 | Register/join reply wait (client) | 10s |
+| Join attempts per visitor (client) | 3, only after the connection broke before `join_ok` |
 | Ping interval | 15s |
 | Heartbeat timeout | 45s (server removes mapping if no message received; client reconnects if no pong received) |
 | Client ping write deadline | 10s |

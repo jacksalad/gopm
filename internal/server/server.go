@@ -14,15 +14,45 @@ import (
 	"gopm/internal/protocol"
 )
 
-// Server-side timeouts.
 const (
-	firstMsgTimeout   = 10 * time.Second // unauthenticated connections must speak promptly
-	pendingTimeout    = 10 * time.Second // how long a visitor waits for the client to join
-	heartbeatTimeout  = 45 * time.Second // a silent control connection is considered dead
-	healthCheckPeriod = 15 * time.Second
 	acceptRetryDelay  = 500 * time.Millisecond // pause after a temporary accept error
 	shutdownWriteWait = time.Second            // how long the shutdown notice may block
 )
+
+// timings collects the server's timeouts. Zero values select the defaults
+// in defaultTimings.
+type timings struct {
+	firstMsg   time.Duration // unauthenticated connections must speak promptly
+	pending    time.Duration // how long a visitor waits for the client to join
+	heartbeat  time.Duration // a silent control connection is considered dead
+	checkEvery time.Duration // heartbeat check period
+}
+
+// defaultTimings mirrors the client side (15s heartbeat, 45s timeout).
+var defaultTimings = timings{
+	firstMsg:   10 * time.Second,
+	pending:    10 * time.Second,
+	heartbeat:  45 * time.Second,
+	checkEvery: 15 * time.Second,
+}
+
+// withDefaults returns t with every zero field taken from defaultTimings.
+func (t timings) withDefaults() timings {
+	d := defaultTimings
+	if t.firstMsg <= 0 {
+		t.firstMsg = d.firstMsg
+	}
+	if t.pending <= 0 {
+		t.pending = d.pending
+	}
+	if t.heartbeat <= 0 {
+		t.heartbeat = d.heartbeat
+	}
+	if t.checkEvery <= 0 {
+		t.checkEvery = d.checkEvery
+	}
+	return t
+}
 
 // Mapping holds a single port mapping registration.
 type Mapping struct {
@@ -57,11 +87,14 @@ type Config struct {
 	BanDuration  time.Duration // default DefaultBanDuration
 	AllowList    string        // comma-separated IPs/CIDRs; empty = allow all
 	AllowPorts   string        // comma-separated ports/ranges clients may map; empty = allow all
+
+	timings timings // optional overrides for tests; zero values use the defaults
 }
 
 // Server is the gopm server instance.
 type Server struct {
 	controlPort  int
+	timings      timings
 	token        string
 	guard        *Guard
 	allow        AllowList
@@ -94,6 +127,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	return &Server{
 		controlPort:  cfg.ControlPort,
+		timings:      cfg.timings.withDefaults(),
 		token:        cfg.Token,
 		guard:        NewGuard(cfg.MaxAuthFails, cfg.BanDuration),
 		allow:        allow,
@@ -218,7 +252,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// Require the first message promptly so unauthenticated idle
 	// connections cannot hold goroutines open indefinitely.
-	conn.SetReadDeadline(time.Now().Add(firstMsgTimeout))
+	conn.SetReadDeadline(time.Now().Add(s.timings.firstMsg))
 	msgType, data, err := protocol.ReadMessage(reader)
 	if err != nil {
 		common.Warn("failed to read first message from %s: %v", conn.RemoteAddr(), err)
@@ -431,7 +465,7 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 
 	s.mu.Lock()
 	s.pending[connID] = pending
-	pending.timer = time.AfterFunc(pendingTimeout, func() {
+	pending.timer = time.AfterFunc(s.timings.pending, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		// A join may have taken the entry after Stop() reported the timer
@@ -467,17 +501,17 @@ func (s *Server) handlePublicConn(m *Mapping, pubConn net.Conn) {
 	}
 }
 
-// healthCheck monitors heartbeat timeout for a mapping.
-// If no message is received within 45 seconds, the mapping is removed.
+// healthCheck monitors heartbeat timeout for a mapping. If no message is
+// received within the heartbeat timeout, the mapping is removed.
 func (s *Server) healthCheck(m *Mapping) {
-	ticker := time.NewTicker(healthCheckPeriod)
+	ticker := time.NewTicker(s.timings.checkEvery)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
 			lastSeen := time.Unix(0, m.lastSeen.Load())
-			if time.Since(lastSeen) > heartbeatTimeout {
+			if time.Since(lastSeen) > s.timings.heartbeat {
 				common.Warn("heartbeat timeout for map=%d, removing mapping", m.MapPort)
 				s.removeMapping(m)
 				return

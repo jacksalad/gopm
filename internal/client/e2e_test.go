@@ -1,8 +1,10 @@
 package client_test
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"gopm/internal/client"
+	"gopm/internal/protocol"
 	"gopm/internal/server"
 )
 
@@ -431,6 +434,90 @@ func TestMultiMappings(t *testing.T) {
 	}
 	if got, err := ask(dialMap(t, p2), "hello"); err != nil || string(got) != "hello" {
 		t.Errorf("mapping 2 answered %q, %v", got, err)
+	}
+}
+
+// startBreakingProxy puts a proxy in front of addr that closes the first
+// breakPerConn data connections of every visitor (first message "join")
+// without forwarding anything, which is what a connection that died on its
+// way looks like to the server. Every other connection is relayed.
+func startBreakingProxy(t *testing.T, addr string, breakPerConn int) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	var mu sync.Mutex
+	joins := map[string]int{} // joins seen per conn_id
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				r := bufio.NewReader(conn)
+				msgType, first, err := protocol.ReadMessage(r)
+				if err != nil {
+					conn.Close()
+					return
+				}
+				if msgType == protocol.TypeJoin {
+					var req protocol.JoinReq
+					json.Unmarshal(first, &req)
+					mu.Lock()
+					joins[req.ConnID]++
+					breakIt := joins[req.ConnID] <= breakPerConn
+					mu.Unlock()
+					if breakIt {
+						conn.Close()
+						return
+					}
+				}
+				serverConn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+				if err != nil {
+					conn.Close()
+					return
+				}
+				// Replay the consumed first message, then relay the rest.
+				if _, err := serverConn.Write(first); err == nil && r.Buffered() > 0 {
+					io.CopyN(serverConn, r, int64(r.Buffered()))
+				}
+				relayPair(conn, serverConn)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A data connection can break before the server answers the join while the
+// visitor is still waiting there. The client joins again on a new
+// connection and the visitor gets its answer.
+func TestTunnelSurvivesBrokenDataConns(t *testing.T) {
+	buf := tapLog(t)
+	mapPort := freePort(t)
+	_, addr := startServer(t, server.Config{})
+	proxy := startBreakingProxy(t, addr, 2) // every visitor loses its first two data connections
+
+	startClient(t, client.ClientConfig{
+		ServerAddr: proxy,
+		LocalAddr:  startService(t, pong),
+		MapPort:    mapPort,
+		Retry:      true,
+	})
+	waitLog(t, buf, fmt.Sprintf("register success map=%d", mapPort))
+
+	for i := 0; i < 3; i++ {
+		got, err := ask(dialMap(t, mapPort), "PING")
+		if err != nil || string(got) != "PONG" {
+			t.Fatalf("visitor %d read %q, %v; want PONG", i, got, err)
+		}
+	}
+	waitLogCount(t, buf, "retrying", 6)
+	if n := buf.count("pending timeout"); n != 0 {
+		t.Errorf("%d visitors timed out on the server", n)
 	}
 }
 
