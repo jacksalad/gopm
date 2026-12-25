@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the release version of gopm.
-const Version = "1.3"
+const Version = "1.3.1"
 
 var (
 	verbose atomic.Bool

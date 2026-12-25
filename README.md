@@ -18,6 +18,10 @@ Go 语言编写的轻量级内网穿透工具，通过反向 TCP 隧道将公网
 
 ## 快速开始
 
+### 下载
+
+到 [Releases](https://github.com/jacksalad/gopm/releases) 下载对应平台的预编译二进制（Linux / macOS / Windows，amd64 与 arm64，静态编译、无依赖），也可以按下面自行编译。
+
 ### 编译
 
 ```bash
